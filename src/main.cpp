@@ -1,5 +1,6 @@
 #include "main.h"
-#include "lemlib/api.hpp" // IWYU pragma: keep
+#include "pros/rtos.hpp"
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <mutex>
@@ -42,21 +43,87 @@ int intakePower = 127;
 pros::Mutex clawMutex;
 
 // ========================================
-// LEMLIB DRIVETRAIN AND ODOMETRY
+// NATIVE PROS DRIVETRAIN (NO LEMLIB PID)
 // ========================================
-lemlib::Drivetrain drivetrain(&left_motors, &right_motors,
-    10, // track width in inches
-    lemlib::Omniwheel::NEW_325, // 3.25 inch omnis
-    450, // configured drivetrain RPM
-    2); // horizontal drift
-// Tracking wheels are not currently used. Do not assign another sensor to IMU port 20.
-// Odometry uses integrated motor encoders and IMU.
-lemlib::OdomSensors sensors(nullptr, nullptr, nullptr, nullptr, &imu);
-// Lateral PID: kP, kI, kD, anti-windup, small error/time, large error/time, slew
-lemlib::ControllerSettings lateral_controller(10, 0, 3, 3, 1, 100, 3, 500, 20);
-// Angular PID: same parameter order, errors in degrees
-lemlib::ControllerSettings angular_controller(2, 0, 10, 3, 1, 100, 3, 500, 0);
-lemlib::Chassis chassis(drivetrain, lateral_controller, angular_controller, sensors);
+const double WHEEL_DIAMETER = 3.25;
+const double WHEEL_PER_MOTOR = 450.0 / 600.0; // verify actual gearing
+const double PI = 3.141592653589793;
+const int TURN_SIGN = -1; // change to -1 only if positive turn decreases IMU rotation
+
+void stopDrive() { left_motors.brake(); right_motors.brake(); }
+void drivePower(int left, int right) {
+    left_motors.move(left); right_motors.move(right);
+}
+double drivePosition(pros::MotorGroup& motors) {
+    auto positions = motors.get_position_all();
+    if (positions.size() != 3) return INFINITY;
+    double sum = 0;
+    for (double p : positions) {
+        if (!std::isfinite(p) || p == PROS_ERR) return INFINITY;
+        sum += p;
+    }
+    return sum / positions.size();
+}
+// Signed inches; speed is motor power 1-127. Stops at first crossing.
+void driveStraight(double inches, int speed = 60, int timeout = 3000) {
+    stopDrive();
+    if (!std::isfinite(inches) || inches == 0 || speed <= 0 || timeout <= 0) return;
+    double l0 = drivePosition(left_motors), r0 = drivePosition(right_motors);
+    if (!std::isfinite(l0) || !std::isfinite(r0)) return;
+    double target = std::abs(inches) * 360 / (PI * WHEEL_DIAMETER * WHEEL_PER_MOTOR);
+    int sign = inches > 0 ? 1 : -1;
+    speed = std::min(speed, 127);
+    uint32_t start = pros::millis();
+    while (!pros::competition::is_disabled() && pros::millis()-start < static_cast<uint32_t>(timeout)) {
+        double l = drivePosition(left_motors), r = drivePosition(right_motors);
+        if (!std::isfinite(l) || !std::isfinite(r)) break;
+        double remaining = target - sign * ((l-l0)+(r-r0))/2;
+        if (remaining <= 0) break;
+        int power = remaining < 100 ? std::min(speed, 25) : speed;
+        drivePower(sign*power, sign*power);
+        pros::delay(10);
+    }
+    stopDrive();
+}
+// Relative IMU turn: positive = clockwise. No reverse correction.
+void turnRelative(double degrees, int speed = 45, int timeout = 2500) {
+    stopDrive();
+    if (!std::isfinite(degrees) || degrees == 0 || speed <= 0 || timeout <= 0 || imu.is_calibrating()) return;
+    double initial = imu.get_rotation();
+    if (!std::isfinite(initial)) return;
+    int sign = degrees > 0 ? 1 : -1;
+    speed = std::min(speed, 127);
+    uint32_t start = pros::millis();
+    while (!pros::competition::is_disabled() && pros::millis()-start < static_cast<uint32_t>(timeout)) {
+        double angle = imu.get_rotation();
+        if (!std::isfinite(angle)) break;
+        double remaining = std::abs(degrees) - sign*(angle-initial);
+        if (remaining <= 2) break;
+        int power = remaining < 20 ? std::min(speed, 20) : speed;
+        drivePower(TURN_SIGN*sign*power, -TURN_SIGN*sign*power);
+        pros::delay(10);
+    }
+    stopDrive();
+}
+void turnDegrees(double degrees, int speed = 45, int timeout = 2500) {
+    turnRelative(degrees, speed, timeout);
+}
+// Absolute heading, shortest direction; heading zero is auton start.
+void turnToHeading(double heading, int timeout = 2500, int speed = 45) {
+    double current = imu.get_heading();
+    if (!std::isfinite(current) || !std::isfinite(heading)) return;
+    turnRelative(std::remainder(heading-current, 360.0), speed, timeout);
+}
+void turnTimed(int power, int milliseconds) {
+    if (milliseconds <= 0) return;
+    power = std::max(-127, std::min(127, power));
+    uint32_t start = pros::millis();
+    while (!pros::competition::is_disabled() && pros::millis()-start < static_cast<uint32_t>(milliseconds)) {
+        drivePower(TURN_SIGN*power, -TURN_SIGN*power);
+        pros::delay(10);
+    }
+    stopDrive();
+}
 
 // ========================================
 // INTERNAL CLAW CONTROL (not student auton commands)
@@ -195,7 +262,14 @@ void releaseClaw(int duration = 1000, int power = 127) {
 // ========================================
 void initialize() {
     pros::lcd::initialize();
-    chassis.calibrate();
+    left_motors.set_encoder_units(pros::E_MOTOR_ENCODER_DEGREES);
+    right_motors.set_encoder_units(pros::E_MOTOR_ENCODER_DEGREES);
+    left_motors.set_brake_mode(pros::E_MOTOR_BRAKE_BRAKE);
+    right_motors.set_brake_mode(pros::E_MOTOR_BRAKE_BRAKE);
+    imu.reset();
+    uint32_t calibrationStart = pros::millis();
+    pros::delay(100);
+    while (imu.is_calibrating() && pros::millis()-calibrationStart < 5000) pros::delay(20);
     // COAST: spin freely; BRAKE: actively slow; HOLD: maintain position.
     lift_motor_left.set_brake_mode(pros::E_MOTOR_BRAKE_HOLD);
     lift_motor_right.set_brake_mode(pros::E_MOTOR_BRAKE_HOLD);
@@ -208,10 +282,9 @@ void initialize() {
     static pros::Task claw_task([]() { while (true) { updateClaw(); pros::delay(20); } });
     static pros::Task screen_task([]() {
         while (true) {
-            auto pose = chassis.getPose();
-            pros::lcd::print(0, "X: %.2f", pose.x);
-            pros::lcd::print(1, "Y: %.2f", pose.y);
-            pros::lcd::print(2, "Theta: %.2f", pose.theta);
+            pros::lcd::print(0, "Left deg: %.2f", drivePosition(left_motors));
+            pros::lcd::print(1, "Right deg: %.2f", drivePosition(right_motors));
+            pros::lcd::print(2, "Heading: %.2f", imu.get_heading());
             pros::lcd::print(3, "Claw RPM: %.1f", claw.get_actual_velocity());
             pros::lcd::print(4, "Claw mA: %d", claw.get_current_draw());
             int state;
@@ -223,58 +296,34 @@ void initialize() {
         }
     });
 }
-void disabled() { stopClaw(); stopLift(); }
+void disabled() { stopDrive(); stopClaw(); stopLift(); }
 void competition_initialize() {}
 
 // ========================================
 // AUTONOMOUS - ENABLE ONE TEST AT A TIME
 // ========================================
 void autonomous() {
-    stopClaw();
-    chassis.setPose(0, 0, 0);
-    // TEST 1: CLAW (enabled)
-    grabClaw(2000);
-    pros::delay(1000);
-    releaseClaw(1000);
-    // TEST 2: LIFT
     /*
-    raiseLift(0.75, 30);
-    pros::delay(500);
-    lowerLift(0.5, 30);
-    lowerLift();
-    */
-    // TEST 3: DRIVETRAIN
-    /*
-    chassis.moveToPoint(0, 24, 3000);
-    chassis.waitUntilDone();
-    chassis.turnToHeading(90, 2000);
-    chassis.waitUntilDone();
-    */
-    // TEST 4: DRIVE AND AUTOMATIC INTAKE
-    /*
-    lowerLift();
-    intakeClawAuto();
-    chassis.moveToPoint(0, 24, 3000);
-    chassis.waitUntilDone();
     stopClaw();
-    */
-    // TEST 5: COLLECT AND SCORE (example positions only)
-    /*
-    lowerLift();
-    intakeClawAuto();
-    chassis.moveToPoint(0, 24, 3000);
-    chassis.waitUntilDone();
+    if (!imu.is_calibrating()) imu.set_rotation(0);
+    // Basic drivetrain test. Replace with competition routine after testing.
+    driveStraight(24, 45);
+    pros::delay(250);
+    turnRelative(90, 35);
+    stopDrive();
     stopClaw();
-    raiseLift(1.5, 50);
-    chassis.moveToPoint(0, 36, 2000);
-    chassis.waitUntilDone();
-    lowerLift(1.2, 30);
-    releaseClaw(1000);
-    chassis.moveToPoint(0, 30, 2000, {.forwards = false});
-    chassis.waitUntilDone();
-    lowerLift();
-    */
+*/
+    driveStraight(4,30);
+    pros::delay(250);
+    raiseLift(1.0,60);
+    pros::delay(200);
     stopClaw();
+    pros::delay(200);
+    releaseClaw(1000, 100);
+    pros::delay(200);
+    lowerLift(0.1,60);
+
+
 }
 
 // ========================================
@@ -283,7 +332,12 @@ void autonomous() {
 void opcontrol() {
     stopClaw(); // Do not start spinning until L1 is pressed.
     while (true) {
-        chassis.arcade(controller.get_analog(ANALOG_LEFT_Y), -controller.get_analog(ANALOG_RIGHT_X));
+        // Preserve the original reversed steering input.
+        int forward = controller.get_analog(ANALOG_LEFT_Y);
+        int turn = -controller.get_analog(ANALOG_RIGHT_X);
+        int left = forward + turn, right = forward - turn;
+        int scale = std::max(127, std::max(std::abs(left), std::abs(right)));
+        drivePower(left*127/scale, right*127/scale);
         // R1 raises, R2 lowers, neither holds.
         if (controller.get_digital(pros::E_CONTROLLER_DIGITAL_R1)) {
             lift_motor_left.move(127);
